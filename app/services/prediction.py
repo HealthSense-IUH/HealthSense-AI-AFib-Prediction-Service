@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 
 import joblib
 import numpy as np
@@ -18,6 +19,7 @@ logger = logging.getLogger("uvicorn.error")
 
 class PredictionService:
     def __init__(self):
+        self._lock = threading.RLock()
         self.model = None
         self.is_model_loaded = False
         self.active_model_file = settings.MODEL_FILE
@@ -27,6 +29,24 @@ class PredictionService:
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models"
         )
         self.load_model(self.active_model_file)
+
+    def _get_lock(self) -> threading.RLock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
+
+    def get_state_snapshot(self) -> tuple[object, list[str], bool, str, str]:
+        """Đọc ảnh chụp nhất quán của model đang active dưới lock."""
+        with self._get_lock():
+            return (
+                self.model,
+                list(self.expected_features),
+                self.is_model_loaded,
+                self.active_model_file,
+                self.model_version,
+            )
 
     def _extract_feature_names(self, model) -> list[str]:
         if isinstance(model, dict):
@@ -114,19 +134,21 @@ class PredictionService:
                 raise ValueError("Stacking bundle feature order does not match its model card.")
             version = str(card.get("version") or "").strip().lstrip("vV")
             freeze_version = str(card.get("freeze_version") or "").strip()
-            self.model = loaded
-            self.active_model_file = model_filename
-            self.model_version = (
+            resolved_version = (
                 f"v{version}"
                 if version
                 else (freeze_version or os.path.splitext(model_filename)[0])
             )
-            self.expected_features = features
-            self.is_model_loaded = True
+            with self._get_lock():
+                self.model = loaded
+                self.active_model_file = model_filename
+                self.model_version = resolved_version
+                self.expected_features = features
+                self.is_model_loaded = True
             logger.info(
                 "Loaded model '%s' (%s, %d features)",
                 model_filename,
-                self.model_version,
+                resolved_version,
                 len(features),
             )
             return True
@@ -175,25 +197,26 @@ class PredictionService:
         The base probabilities give the disagreement sigma_dis used by the temporal persistence
         rule; non-stacking models return an empty dict.
         """
-        if not self.is_model_loaded or self.model is None:
-            raise RuntimeError(f"Model '{self.active_model_file}' is not loaded.")
-        missing = [name for name in self.expected_features if name not in features_dict]
+        model, expected_features, is_loaded, active_model_file, _ = self.get_state_snapshot()
+        if not is_loaded or model is None:
+            raise RuntimeError(f"Model '{active_model_file}' is not loaded.")
+        missing = [name for name in expected_features if name not in features_dict]
         if missing:
             raise ValueError(
                 f"Missing required model features: {missing}. "
                 "V6 needs raw PPG (CSV) or a supplied ppg_ac value; RR alone cannot provide PPG_AC."
             )
         input_df = pd.DataFrame(
-            [[features_dict[name] for name in self.expected_features]],
-            columns=self.expected_features,
+            [[features_dict[name] for name in expected_features]],
+            columns=expected_features,
         )
         if not np.isfinite(input_df.to_numpy(dtype=float)).all():
             raise ValueError("Model features must all be finite numbers.")
 
         base_output: dict[str, float] = {}
-        if isinstance(self.model, dict):
-            bases = self.model["base_models"]
-            meta = self.model["meta"]
+        if isinstance(model, dict):
+            bases = model["base_models"]
+            meta = model["meta"]
             base_probabilities = pd.DataFrame(
                 {name: base.predict_proba(input_df)[:, 1] for name, base in bases.items()}
             )
@@ -204,11 +227,11 @@ class PredictionService:
             )
             probabilities = meta.predict_proba(meta_input)[0]
             classes = list(meta.classes_)
-        elif hasattr(self.model, "predict_proba"):
-            probabilities = self.model.predict_proba(input_df)[0]
-            classes = list(getattr(self.model, "classes_", [0, 1]))
+        elif hasattr(model, "predict_proba"):
+            probabilities = model.predict_proba(input_df)[0]
+            classes = list(getattr(model, "classes_", [0, 1]))
         else:
-            predicted = str(self.model.predict(input_df)[0]).strip().lower()
+            predicted = str(model.predict(input_df)[0]).strip().lower()
             return float(predicted in ("1", "1.0", "afib", "true")), {}
 
         positive = [

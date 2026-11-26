@@ -20,6 +20,8 @@ class S3Client:
         config = Config(
             region_name=self.region,
             signature_version="s3v4",
+            connect_timeout=10,
+            read_timeout=30,
             retries={"max_attempts": 3, "mode": "standard"},
         )
 
@@ -43,7 +45,11 @@ class S3Client:
         try:
             logger.info(f"Downloading file from S3 bucket '{self.bucket}' with key '{s3_key}'...")
             response = self.client.get_object(Bucket=self.bucket, Key=s3_key)
-            content = response["Body"].read()
+            body = response["Body"]
+            try:
+                content = body.read()
+            finally:
+                body.close()
             logger.info(f"Downloaded {len(content)} bytes successfully for key '{s3_key}'.")
             return content
         except ClientError as e:

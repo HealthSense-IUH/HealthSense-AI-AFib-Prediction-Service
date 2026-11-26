@@ -56,39 +56,54 @@ def _build_callback_headers(record_id: int, status_or_label: str) -> dict[str, s
     return headers
 
 
+def _build_fail_callback_url(base_url: str) -> str:
+    """Nối /fail an toàn dù CORE_CALLBACK_URL có dấu '/' ở cuối hay không."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    return f"{cleaned}/fail" if cleaned else ""
+
+
 def _send_callback_with_retry(
-    url: str, payload: dict, record_id: int, status_or_label: str
+    url: str,
+    payload: dict,
+    record_id: int,
+    status_or_label: str,
+    http_client: httpx.Client | None = None,
 ) -> bool:
     """Gửi PATCH callback về Core Service kèm retry backoff khi lỗi mạng hoặc HTTP 5xx."""
     if not url or not url.strip():
         logger.warning(f"[Record {record_id}] CORE_CALLBACK_URL not configured, skipping callback.")
         return False
     max_attempts = len(CALLBACK_RETRY_DELAYS) + 1
-    for attempt in range(1, max_attempts + 1):
-        try:
-            headers = _build_callback_headers(record_id, status_or_label)
-            with httpx.Client(timeout=10.0) as client:
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=10.0)
+    try:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                headers = _build_callback_headers(record_id, status_or_label)
                 response = client.patch(url, json=payload, headers=headers)
-            status_code = getattr(response, "status_code", 200)
-            if not isinstance(status_code, int) or status_code in (200, 204):
-                return True
-            if status_code < 500 and status_code != 429:
-                logger.error(
-                    f"[Record {record_id}] Callback rejected with client status "
-                    f"{status_code}: {getattr(response, 'text', '')}"
+                status_code = getattr(response, "status_code", 200)
+                if not isinstance(status_code, int) or status_code in (200, 204):
+                    return True
+                if status_code < 500 and status_code != 429:
+                    logger.error(
+                        f"[Record {record_id}] Callback rejected with client status "
+                        f"{status_code}: {getattr(response, 'text', '')}"
+                    )
+                    return False
+                logger.warning(
+                    f"[Record {record_id}] Callback attempt {attempt}/{max_attempts} failed "
+                    f"with status {status_code}"
                 )
-                return False
-            logger.warning(
-                f"[Record {record_id}] Callback attempt {attempt}/{max_attempts} failed "
-                f"with status {status_code}"
-            )
-        except Exception as err:
-            logger.warning(
-                f"[Record {record_id}] Callback attempt {attempt}/{max_attempts} error: {err}"
-            )
-        if attempt < max_attempts:
-            time.sleep(CALLBACK_RETRY_DELAYS[attempt - 1])
-    return False
+            except Exception as err:
+                logger.warning(
+                    f"[Record {record_id}] Callback attempt {attempt}/{max_attempts} error: {err}"
+                )
+            if attempt < max_attempts:
+                time.sleep(CALLBACK_RETRY_DELAYS[attempt - 1])
+        return False
+    finally:
+        if owns_client:
+            client.close()
 
 
 class RabbitMQConsumer:
@@ -100,7 +115,23 @@ class RabbitMQConsumer:
         max_workers = max(1, int(getattr(settings, "AI_MAX_WORKERS", 2) or 2))
         self._max_workers = max_workers
         self._executor: ThreadPoolExecutor | None = None
+        self._http_client: httpx.Client | None = None
         self._connect_task: asyncio.Task | None = None
+
+    @property
+    def is_rabbitmq_configured(self) -> bool:
+        return bool((settings.RABBITMQ_URL or "").strip())
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(
+            self._is_running and self.connection is not None and not self.connection.is_closed
+        )
+
+    def _get_http_client(self) -> httpx.Client:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.Client(timeout=10.0)
+        return self._http_client
 
     async def start(self):
         """Bắt đầu kết nối RabbitMQ ở nền; không chặn quá trình khởi động ứng dụng.
@@ -179,6 +210,9 @@ class RabbitMQConsumer:
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
+        if self._http_client is not None:
+            self._http_client.close()
+            self._http_client = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
@@ -318,37 +352,52 @@ class RabbitMQConsumer:
             )
 
             # 4. Gửi HTTP PATCH callback về Core Service (kèm retry & HMAC signature)
+            _, _, _, active_model_file, model_version = prediction_service.get_state_snapshot()
             callback_payload = {
                 "recordId": record_id,
                 "predictionLabel": callback_label,
                 "confidence": round(afib_probability, 4),
                 "hrvFeaturesJson": json.dumps(features),
                 "afAlert": bool(analysis["alert"]),
-                "modelVersion": settings.MODEL_FILE,
+                "modelVersion": model_version or active_model_file or settings.MODEL_FILE,
             }
 
             logger.info(
                 f"[Record {record_id}] Sending callback to Core Service: {settings.CORE_CALLBACK_URL}"
             )
             if _send_callback_with_retry(
-                settings.CORE_CALLBACK_URL, callback_payload, record_id, callback_label
+                settings.CORE_CALLBACK_URL,
+                callback_payload,
+                record_id,
+                callback_label,
+                http_client=self._get_http_client(),
             ):
                 logger.info(f"[Record {record_id}] Callback successful! Core Service updated.")
             else:
-                logger.error(f"[Record {record_id}] Callback exhausted retries.")
+                logger.critical(
+                    f"[Record {record_id}] Callback exhausted retries; Core Service may remain in PROCESSING until stuck-record recovery."
+                )
 
         except Exception as e:
             logger.error(
                 f"[Record {record_id}] Failed during processing or callback: {str(e)}",
                 exc_info=True,
             )
-            fail_url = f"{settings.CORE_CALLBACK_URL}/fail"
+            fail_url = _build_fail_callback_url(settings.CORE_CALLBACK_URL)
             fail_payload = {"recordId": record_id, "errorReason": str(e)}
             logger.info(f"[Record {record_id}] Sending fail callback to {fail_url}")
-            if _send_callback_with_retry(fail_url, fail_payload, record_id, "FAILED"):
+            if _send_callback_with_retry(
+                fail_url,
+                fail_payload,
+                record_id,
+                "FAILED",
+                http_client=self._get_http_client(),
+            ):
                 logger.info(f"[Record {record_id}] FAIL callback successful.")
             else:
-                logger.error(f"[Record {record_id}] FAIL callback exhausted retries.")
+                logger.critical(
+                    f"[Record {record_id}] FAIL callback exhausted retries; Core Service may remain in PROCESSING until stuck-record recovery."
+                )
 
 
 consumer = RabbitMQConsumer()

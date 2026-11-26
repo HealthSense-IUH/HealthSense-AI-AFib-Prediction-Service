@@ -75,6 +75,10 @@ class HealthCheckResponse(BaseModel):
     model_version: str = Field(default="none")
     active_model_file: str | None = Field(default=None, description="Tên file model đang kích hoạt")
     feature_count: int | None = Field(default=None, description="Số lượng đặc trưng model yêu cầu")
+    rabbitmq_connected: bool | None = Field(
+        default=None,
+        description="Trạng thái kết nối RabbitMQ consumer (None nếu không cấu hình broker)",
+    )
 
 
 class ModelInfo(BaseModel):

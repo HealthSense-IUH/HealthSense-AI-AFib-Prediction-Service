@@ -1,5 +1,6 @@
 # Không copy những thứ này vào Docker image
 venv/
+.venv/
 __pycache__/
 *.pyc
 .git/
@@ -8,6 +9,17 @@ __pycache__/
 .env
 .vscode/
 .idea/
+.ruff_cache/
+.pytest_cache/
+.agents/
 *.md
 docker-compose*.yml
 Dockerfile
+tests/
+docs/
+scripts/
+# Chỉ đóng gói model V6 đã verify, không kéo model legacy v1-v4 vào image production
+app/models/v1.*
+app/models/v2.*
+app/models/v3.*
+app/models/v4.*

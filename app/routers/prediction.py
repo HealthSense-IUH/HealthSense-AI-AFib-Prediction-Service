@@ -1,5 +1,6 @@
 """Router cho API dự đoán rung tâm nhĩ (AFib)."""
 
+import asyncio
 import io
 
 import pandas as pd
@@ -13,6 +14,7 @@ from app.schemas.health_data import (
     SelectModelRequest,
     SensorDataRequest,
 )
+from app.services.consumer import consumer
 from app.services.feature_engineering import (
     PoorSignalQualityError,
     extract_features_from_csv_data,
@@ -37,14 +39,19 @@ models_router = APIRouter(prefix="/api", tags=["Model Management"])
 @router.get("/health", response_model=HealthCheckResponse)
 async def health_check():
     """Kiểm tra trạng thái hoạt động của AI AFib Prediction Service và model hiện tại."""
-    if not prediction_service.is_model_loaded:
+    _, expected_features, is_loaded, active_model_file, model_version = (
+        prediction_service.get_state_snapshot()
+    )
+    if not is_loaded:
         raise HTTPException(status_code=503, detail="Configured AI model is not loaded.")
+    rabbitmq_status = consumer.is_connected if consumer.is_rabbitmq_configured else None
     return HealthCheckResponse(
         status="ok",
-        model_loaded=prediction_service.is_model_loaded,
-        model_version=prediction_service.model_version,
-        active_model_file=prediction_service.active_model_file,
-        feature_count=len(prediction_service.expected_features),
+        model_loaded=is_loaded,
+        model_version=model_version,
+        active_model_file=active_model_file,
+        feature_count=len(expected_features),
+        rabbitmq_connected=rabbitmq_status,
     )
 
 
@@ -70,6 +77,53 @@ async def switch_model(request: SelectModelRequest):
     return await health_check()
 
 
+def _predict_rr_sync(request: SensorDataRequest) -> PredictionResponse:
+    # Lọc sinh lý + SQI nằm trong extract_hrv_features (pipeline v4)
+    features = extract_hrv_features(request.rr_intervals)
+    if request.ppg_ac is not None:
+        features["PPG_AC"] = request.ppg_ac
+    prediction_label, confidence = prediction_service.predict(features)
+    _, _, _, _, model_version = prediction_service.get_state_snapshot()
+    return PredictionResponse(
+        prediction=prediction_label,
+        confidence=round(confidence, 4),
+        features=HRVFeatures(**features),
+        model_version=model_version,
+    )
+
+
+def _predict_csv_sync(content: bytes) -> PredictionResponse:
+    df = pd.read_csv(io.BytesIO(content))
+
+    # Hỗ trợ cả Time(ms) và time, IR hoặc ppg
+    time_col = "Time(ms)" if "Time(ms)" in df.columns else "time"
+    ppg_col = "IR" if "IR" in df.columns else "ppg"
+
+    if time_col not in df.columns or ppg_col not in df.columns:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File CSV phải có cột thời gian và tín hiệu (VD: '{time_col}' và '{ppg_col}')",
+        )
+
+    # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu, giống hệt consumer RabbitMQ
+    time_ms_array, ppg_array, fs = prepare_recording(
+        df[time_col].to_numpy(dtype=float), df[ppg_col].to_numpy(dtype=float)
+    )
+
+    # Đặc trưng của cả bản ghi (hiển thị) + dự đoán theo cửa sổ 30 s / bước 10 s
+    features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
+    analysis = analyse_recording(time_ms_array, ppg_array, fs, prediction_service)
+    _, _, _, _, model_version = prediction_service.get_state_snapshot()
+
+    return PredictionResponse(
+        prediction="AFib_Probability",
+        confidence=round(analysis["meanProbability"], 4),
+        features=HRVFeatures(**features),
+        model_version=model_version,
+        window_analysis=analysis,
+    )
+
+
 @router.post("/predict", response_model=PredictionResponse)
 async def predict(request: SensorDataRequest):
     if request.is_workout_active:
@@ -87,19 +141,7 @@ async def predict(request: SensorDataRequest):
         )
 
     try:
-        # Lọc sinh lý + SQI nằm trong extract_hrv_features (pipeline v4)
-        features = extract_hrv_features(request.rr_intervals)
-        if request.ppg_ac is not None:
-            features["PPG_AC"] = request.ppg_ac
-        prediction_label, confidence = prediction_service.predict(features)
-
-        return PredictionResponse(
-            prediction=prediction_label,
-            confidence=round(confidence, 4),
-            features=HRVFeatures(**features),
-            model_version=prediction_service.model_version,
-        )
-
+        return await asyncio.to_thread(_predict_rr_sync, request)
     except HTTPException:
         raise
     except PoorSignalQualityError as pe:
@@ -120,34 +162,9 @@ async def predict_from_csv(file: UploadFile = File(...)):
 
     try:
         content = await file.read()
-        df = pd.read_csv(io.BytesIO(content))
-
-        # Hỗ trợ cả Time(ms) và time, IR hoặc ppg
-        time_col = "Time(ms)" if "Time(ms)" in df.columns else "time"
-        ppg_col = "IR" if "IR" in df.columns else "ppg"
-
-        if time_col not in df.columns or ppg_col not in df.columns:
-            raise HTTPException(
-                status_code=400,
-                detail=f"File CSV phải có cột thời gian và tín hiệu (VD: '{time_col}' và '{ppg_col}')",
-            )
-
-        # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu, giống hệt consumer RabbitMQ
-        time_ms_array, ppg_array, fs = prepare_recording(
-            df[time_col].to_numpy(dtype=float), df[ppg_col].to_numpy(dtype=float)
-        )
-
-        # Đặc trưng của cả bản ghi (hiển thị) + dự đoán theo cửa sổ 30 s / bước 10 s
-        features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
-        analysis = analyse_recording(time_ms_array, ppg_array, fs, prediction_service)
-
-        return PredictionResponse(
-            prediction="AFib_Probability",
-            confidence=round(analysis["meanProbability"], 4),
-            features=HRVFeatures(**features),
-            model_version=prediction_service.model_version,
-            window_analysis=analysis,
-        )
+        return await asyncio.to_thread(_predict_csv_sync, content)
+    except HTTPException:
+        raise
     except PoorSignalQualityError as pe:
         raise HTTPException(status_code=422, detail=str(pe)) from pe
     except ValueError as ve:
