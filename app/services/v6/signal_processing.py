@@ -50,10 +50,18 @@ def prepare_recording(time_values, ppg_values) -> tuple[np.ndarray, np.ndarray, 
 
 def bandpass_filter(ppg: np.ndarray, fs: float) -> np.ndarray:
     """Lọc thông dải Butterworth bậc 4 (0.5–8.0 Hz) hai chiều không lệch pha (sosfiltfilt)."""
+    if not np.isfinite(fs) or fs <= 2.0 * BANDPASS_HIGH:
+        raise ValueError(
+            f"Tần số lấy mẫu fs={fs} Hz quá thấp cho bộ lọc bandpass {BANDPASS_LOW}-{BANDPASS_HIGH} Hz."
+        )
+    ppg_arr = np.asarray(ppg, dtype=float)
     sos = sp_signal.butter(
         BANDPASS_ORDER, [BANDPASS_LOW, BANDPASS_HIGH], btype="bandpass", fs=fs, output="sos"
     )
-    return sp_signal.sosfiltfilt(sos, ppg)
+    min_len = 3 * (2 * sos.shape[0] + 1)
+    if len(ppg_arr) <= min_len:
+        raise ValueError(f"Tín hiệu PPG quá ngắn ({len(ppg_arr)} mẫu) để lọc bandpass.")
+    return sp_signal.sosfiltfilt(sos, ppg_arr)
 
 
 def detect_beats(ppg_filtered: np.ndarray, fs: float) -> np.ndarray:

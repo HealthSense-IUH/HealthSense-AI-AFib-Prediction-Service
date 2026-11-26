@@ -1,11 +1,11 @@
-"""Router cho API dự đoán rung tâm nhĩ (AFib)."""
+"""Router cho API dự đoán rung tâm nhĩ (AFib) và quản lý mô hình V6."""
 
 import asyncio
-import io
+import hmac
 
-import pandas as pd
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Header, HTTPException, UploadFile
 
+from app.config import settings
 from app.schemas.health_data import (
     HealthCheckResponse,
     HRVFeatures,
@@ -22,23 +22,36 @@ from app.services.feature_engineering import (
 )
 from app.services.prediction import prediction_service
 from app.services.recording import prepare_recording
+from app.services.v6.csv_loader import load_ppg_csv_bytes
 from app.services.windowing import analyse_recording
 
 router = APIRouter(prefix="/api", tags=["Prediction"])
 
-# Router riêng cho quản lý model.
-#
-# FastAPI CỘNG DỒN tag của route vào tag của router chứ không ghi đè. Trước đây
-# hai route /models và /models/active nằm chung `router` (tag "Prediction") rồi
-# tự khai thêm tags=["Model Management"], nên chúng mang CẢ HAI tag và Swagger
-# vẽ chúng ở cả hai mục — nhìn như service có endpoint trùng lặp. Tách thành
-# router riêng là cách duy nhất cho mỗi route đúng một tag.
+# Router riêng cho quản lý model để Swagger không hiện trùng tag.
 models_router = APIRouter(prefix="/api", tags=["Model Management"])
+
+
+def _verify_model_switch_auth(admin_key: str | None) -> None:
+    """Bảo vệ endpoint đổi nóng model: chỉ cho phép khi khớp X-AI-Admin-Key (hoặc dev flag)."""
+    configured_key = (settings.AI_ADMIN_API_KEY or settings.AI_CALLBACK_SECRET or "").strip()
+    if configured_key:
+        provided = (admin_key or "").strip()
+        if not provided or not hmac.compare_digest(provided, configured_key):
+            raise HTTPException(
+                status_code=403,
+                detail="Thiếu hoặc sai header X-AI-Admin-Key để đổi mô hình.",
+            )
+        return
+    if not settings.ALLOW_UNAUTHENTICATED_MODEL_SWITCH:
+        raise HTTPException(
+            status_code=403,
+            detail="Đổi nóng mô hình đang bị khóa (chưa cấu hình AI_ADMIN_API_KEY).",
+        )
 
 
 @router.get("/health", response_model=HealthCheckResponse)
 async def health_check():
-    """Kiểm tra trạng thái hoạt động của AI AFib Prediction Service và model hiện tại."""
+    """Liveness/Health check: kiểm tra model AI đang nạp và trạng thái RabbitMQ consumer."""
     _, expected_features, is_loaded, active_model_file, model_version = (
         prediction_service.get_state_snapshot()
     )
@@ -55,6 +68,15 @@ async def health_check():
     )
 
 
+@router.get("/ready", response_model=HealthCheckResponse)
+async def readiness_check():
+    """Readiness probe: trả 503 nếu model chưa nạp hoặc RabbitMQ đã cấu hình nhưng mất kết nối."""
+    res = await health_check()
+    if consumer.is_rabbitmq_configured and not consumer.is_connected:
+        raise HTTPException(status_code=503, detail="RabbitMQ consumer is not connected yet.")
+    return res
+
+
 @models_router.get("/models", response_model=ModelListResponse)
 async def list_models():
     """Liệt kê danh sách tất cả các mô hình có sẵn trong thư mục app/models."""
@@ -66,9 +88,13 @@ async def list_models():
 
 
 @models_router.post("/models/active", response_model=HealthCheckResponse)
-async def switch_model(request: SelectModelRequest):
-    """Chuyển đổi nóng mô hình AI đang chạy mà không cần restart server."""
-    success = prediction_service.load_model(request.model_file)
+async def switch_model(
+    request: SelectModelRequest,
+    x_ai_admin_key: str | None = Header(default=None, alias="X-AI-Admin-Key"),
+):
+    """Chuyển đổi nóng mô hình AI đang chạy (được bảo vệ bởi X-AI-Admin-Key)."""
+    _verify_model_switch_auth(x_ai_admin_key)
+    success = await asyncio.to_thread(prediction_service.load_model, request.model_file)
     if not success:
         raise HTTPException(
             status_code=400,
@@ -78,7 +104,7 @@ async def switch_model(request: SelectModelRequest):
 
 
 def _predict_rr_sync(request: SensorDataRequest) -> PredictionResponse:
-    # Lọc sinh lý + SQI nằm trong extract_hrv_features (pipeline v4)
+    # Lọc sinh lý + SQI nằm trong extract_hrv_features
     features = extract_hrv_features(request.rr_intervals)
     if request.ppg_ac is not None:
         features["PPG_AC"] = request.ppg_ac
@@ -93,22 +119,10 @@ def _predict_rr_sync(request: SensorDataRequest) -> PredictionResponse:
 
 
 def _predict_csv_sync(content: bytes) -> PredictionResponse:
-    df = pd.read_csv(io.BytesIO(content))
-
-    # Hỗ trợ cả Time(ms) và time, IR hoặc ppg
-    time_col = "Time(ms)" if "Time(ms)" in df.columns else "time"
-    ppg_col = "IR" if "IR" in df.columns else "ppg"
-
-    if time_col not in df.columns or ppg_col not in df.columns:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File CSV phải có cột thời gian và tín hiệu (VD: '{time_col}' và '{ppg_col}')",
-        )
+    parsed = load_ppg_csv_bytes(content)
 
     # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu, giống hệt consumer RabbitMQ
-    time_ms_array, ppg_array, fs = prepare_recording(
-        df[time_col].to_numpy(dtype=float), df[ppg_col].to_numpy(dtype=float)
-    )
+    time_ms_array, ppg_array, fs = prepare_recording(parsed.time_values, parsed.ppg_values)
 
     # Đặc trưng của cả bản ghi (hiển thị) + dự đoán theo cửa sổ 30 s / bước 10 s
     features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
@@ -157,11 +171,17 @@ async def predict(request: SensorDataRequest):
 
 @router.post("/predict-csv", response_model=PredictionResponse)
 async def predict_from_csv(file: UploadFile = File(...)):
-    if not file.filename or not file.filename.endswith(".csv"):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Vui lòng tải lên file định dạng CSV.")
 
     try:
-        content = await file.read()
+        max_bytes = settings.MAX_CSV_BYTES
+        content = await file.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File CSV vượt quá giới hạn tối đa ({max_bytes // (1024 * 1024)} MB).",
+            )
         return await asyncio.to_thread(_predict_csv_sync, content)
     except HTTPException:
         raise

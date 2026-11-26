@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import hmac
-import io
 import json
 import logging
 import time
@@ -10,14 +9,13 @@ from urllib.parse import urlsplit
 
 import aio_pika
 import httpx
-import numpy as np
-import pandas as pd
 
 from app.config import settings
 from app.services.feature_engineering import extract_features_from_csv_data
 from app.services.prediction import prediction_service
 from app.services.recording import prepare_recording
 from app.services.s3_client import s3_client
+from app.services.v6.csv_loader import load_ppg_csv_bytes
 from app.services.v6.display_metrics import build_chart_waveform
 from app.services.v6.temporal_rule import classify_afib_label
 from app.services.windowing import analyse_recording
@@ -257,33 +255,17 @@ class RabbitMQConsumer:
             logger.info(f"[Record {record_id}] Downloading CSV from S3 key: {s3_key}")
             content = s3_client.download_file_as_bytes(s3_key)
 
-            # 2. Phân tích CSV
-            df = pd.read_csv(io.BytesIO(content))
-            time_col = "Time(ms)" if "Time(ms)" in df.columns else "time"
-            ppg_col = "IR" if "IR" in df.columns else "ppg"
-
-            if time_col not in df.columns or ppg_col not in df.columns:
-                raise ValueError(f"File CSV thiếu cột '{time_col}' hoặc '{ppg_col}'")
+            # 2. Phân tích CSV dùng chung với endpoint HTTP (hỗ trợ BOM, kiểm tra cột & SpO2/Bpm)
+            parsed = load_ppg_csv_bytes(content)
 
             # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu (dùng chung với endpoint HTTP)
-            time_ms_array, ppg_array, fs = prepare_recording(
-                df[time_col].to_numpy(dtype=float), df[ppg_col].to_numpy(dtype=float)
-            )
+            time_ms_array, ppg_array, fs = prepare_recording(parsed.time_values, parsed.ppg_values)
 
             logger.info(
                 f"[Record {record_id}] Extracting HRV features (fs={fs:.2f}Hz, samples after 2s trim={len(ppg_array)})..."
             )
             features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
-
-            # SpO2 / BPM do firmware tính sẵn (cột trong CSV thiết bị).
-            # Vài giây đầu firmware chưa kịp tính nên ghi 0 -> chỉ lấy giá trị > 0.
-            # Lưu ý: SpO2 từ firmware cũ chưa hiệu chuẩn — hiển thị mức "tham khảo".
-            for col, key in [("SpO2", "deviceSpO2"), ("Bpm", "deviceBpm")]:
-                if col in df.columns:
-                    vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-                    vals = vals[np.isfinite(vals) & (vals > 0)]
-                    if len(vals) >= 5:
-                        features[key] = round(float(np.median(vals)), 1)
+            features.update(parsed.device_metrics)
 
             # --- TẠO DỮ LIỆU ĐỒ THỊ 300 ĐIỂM CHO APP/WEB ---
             try:

@@ -40,14 +40,22 @@ class S3Client:
         # pyrefly: ignore [no-matching-overload]
         self.client = boto3.client(**client_kwargs)
 
-    def download_file_as_bytes(self, s3_key: str) -> bytes:
-        """Tải file từ bucket S3 trả về dưới dạng bytes."""
+    def download_file_as_bytes(self, s3_key: str, max_bytes: int | None = None) -> bytes:
+        """Tải file từ bucket S3 trả về dưới dạng bytes (có giới hạn dung lượng chống OOM)."""
+        limit = max_bytes if max_bytes is not None else settings.MAX_CSV_BYTES
         try:
             logger.info(f"Downloading file from S3 bucket '{self.bucket}' with key '{s3_key}'...")
             response = self.client.get_object(Bucket=self.bucket, Key=s3_key)
+            content_length = response.get("ContentLength")
             body = response["Body"]
             try:
-                content = body.read()
+                if isinstance(content_length, int) and content_length > limit:
+                    raise ValueError(
+                        f"File S3 vượt quá giới hạn cho phép ({content_length} > {limit} bytes)."
+                    )
+                content = body.read(limit + 1)
+                if len(content) > limit:
+                    raise ValueError(f"File S3 vượt quá giới hạn cho phép ({limit} bytes).")
             finally:
                 body.close()
             logger.info(f"Downloaded {len(content)} bytes successfully for key '{s3_key}'.")
