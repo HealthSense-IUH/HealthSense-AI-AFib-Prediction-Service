@@ -18,6 +18,8 @@ from app.services.feature_engineering import extract_features_from_csv_data
 from app.services.prediction import prediction_service
 from app.services.recording import prepare_recording
 from app.services.s3_client import s3_client
+from app.services.v6.display_metrics import build_chart_waveform
+from app.services.v6.temporal_rule import classify_afib_label
 from app.services.windowing import analyse_recording
 
 logger = logging.getLogger("uvicorn.error")
@@ -283,50 +285,17 @@ class RabbitMQConsumer:
                     if len(vals) >= 5:
                         features[key] = round(float(np.median(vals)), 1)
 
-            # --- TẠO DỮ LIỆU ĐỒ THỊ BẰNG PYTHON ---
+            # --- TẠO DỮ LIỆU ĐỒ THỊ 300 ĐIỂM CHO APP/WEB ---
             try:
-                # pyrefly: ignore[untyped-import]
-                import scipy.signal
-
-                from app.services.feature_engineering import butter_bandpass_filter
-
-                # 1. Nghịch đảo (Inversion)
-                y_inverted = -1.0 * ppg_array
-
-                # 2. Lọc nhiễu (Butterworth Bandpass Filter)
-                # Dùng dải 0.5Hz đến 5.0Hz để làm phẳng dốc hô hấp và loại bỏ nhiễu điện
-                y_clean = butter_bandpass_filter(
-                    y_inverted, lowcut=0.5, highcut=5.0, fs=fs, order=3
-                )
-
-                # 3. Giảm mẫu nội suy (Downsampling bằng Fourier) xuống 300 điểm
-                target_points = 300
-                if len(y_clean) > target_points:
-                    y_resampled = scipy.signal.resample(y_clean, target_points)
-                else:
-                    y_resampled = y_clean
-
-                # 4. Chuẩn hóa biên độ (Min-Max Scaling về khung [0, 100])
-                y_min = np.min(y_resampled)
-                y_max = np.max(y_resampled)
-                if y_max > y_min:
-                    y_norm = 100.0 * (y_resampled - y_min) / (y_max - y_min)
-                else:
-                    y_norm = np.zeros_like(y_resampled)
-
-                # Làm tròn 2 chữ số thập phân cho nhẹ JSON (300 điểm ~ 3KB)
-                features["chartData"] = np.round(y_norm, 2).tolist()
+                features["chartData"] = build_chart_waveform(ppg_array, fs=fs, target_points=300)
                 logger.info(
                     f"[Record {record_id}] Generated chartData ({len(features['chartData'])} points)"
                 )
             except Exception as chart_err:
                 logger.error(f"[Record {record_id}] Failed to generate chartData: {str(chart_err)}")
                 features["chartData"] = []
-            # --------------------------------------
 
-            # 3. Dự đoán theo cửa sổ 30 s / bước 10 s và quy tắc temporal persistence.
-            # confidence = trung bình P_meta của các cửa sổ qua SQI; chi tiết từng cửa sổ và cờ
-            # cảnh báo đi kèm trong hrvFeaturesJson nên hợp đồng callback với Core giữ nguyên.
+            # 3. Dự đoán theo cửa sổ 30 s / bước 10 s và quy tắc temporal persistence (V6 Global Rule V2).
             logger.info(f"[Record {record_id}] Running window-level AFib prediction...")
             analysis = analyse_recording(time_ms_array, ppg_array, fs, prediction_service)
             afib_probability = round(analysis["meanProbability"], 4)
@@ -338,14 +307,7 @@ class RabbitMQConsumer:
                 f"branch={analysis['alertBranch']}"
             )
 
-            if afib_probability < 0.30:
-                callback_label = "NORMAL"
-            elif afib_probability < 0.50:
-                callback_label = "UNCERTAIN"
-            elif afib_probability < 0.70:
-                callback_label = "AFIB_SUSPECTED"
-            else:
-                callback_label = "AFIB"
+            callback_label = classify_afib_label(afib_probability)
 
             logger.info(
                 f"[Record {record_id}] Prediction done: prob={afib_probability:.4f}, label={callback_label}"

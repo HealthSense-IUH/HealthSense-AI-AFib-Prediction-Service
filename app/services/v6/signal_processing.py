@@ -1,0 +1,82 @@
+"""Bước 1 của pipeline V6: Chuẩn bị bản ghi PPG, lọc Bandpass, dò đỉnh nhịp và tạo chuỗi NN."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy import signal as sp_signal
+
+from app.services.v6.constants import (
+    BANDPASS_HIGH,
+    BANDPASS_LOW,
+    BANDPASS_ORDER,
+    DEFAULT_FS,
+    MIN_BEAT_DISTANCE_S,
+    NN_MAX_MS,
+    NN_MIN_MS,
+    PEAK_PROMINENCE_Z,
+    WARMUP_MS,
+)
+
+_FS_ESTIMATE_SAMPLES = 100
+_MIN_SAMPLES_AFTER_TRIM = 100
+
+
+def prepare_recording(time_values, ppg_values) -> tuple[np.ndarray, np.ndarray, float]:
+    """Chuẩn hóa cột thời gian về ms, ước lượng tần số lấy mẫu `fs` và cắt bỏ 2 giây khởi động."""
+    time_ms = np.asarray(time_values, dtype=float)
+    ppg = np.asarray(ppg_values, dtype=float)
+    if len(time_ms) != len(ppg):
+        raise ValueError("Cột thời gian và cột PPG phải có cùng số mẫu.")
+
+    if len(time_ms) >= 2 and np.max(time_ms) < 100000 and np.mean(np.diff(time_ms)) < 1.0:
+        time_ms = time_ms * 1000.0
+
+    fs = DEFAULT_FS
+    if len(time_ms) >= 2:
+        dt_s = np.mean(np.diff(time_ms[:_FS_ESTIMATE_SAMPLES])) / 1000.0
+        if dt_s > 0:
+            fs = 1.0 / dt_s
+
+    if len(time_ms) > 0:
+        keep = time_ms >= time_ms[0] + WARMUP_MS
+        if np.sum(keep) >= _MIN_SAMPLES_AFTER_TRIM:
+            time_ms, ppg = time_ms[keep], ppg[keep]
+        else:
+            cut = int(WARMUP_MS / 1000.0 * fs)
+            if len(time_ms) > cut + 50:
+                time_ms, ppg = time_ms[cut:], ppg[cut:]
+    return time_ms, ppg, float(fs)
+
+
+def bandpass_filter(ppg: np.ndarray, fs: float) -> np.ndarray:
+    """Lọc thông dải Butterworth bậc 4 (0.5–8.0 Hz) hai chiều không lệch pha (sosfiltfilt)."""
+    sos = sp_signal.butter(
+        BANDPASS_ORDER, [BANDPASS_LOW, BANDPASS_HIGH], btype="bandpass", fs=fs, output="sos"
+    )
+    return sp_signal.sosfiltfilt(sos, ppg)
+
+
+def detect_beats(ppg_filtered: np.ndarray, fs: float) -> np.ndarray:
+    """Dò đỉnh nhịp tim trên sóng PPG chuẩn hóa z-score, trả về thời điểm nhịp (giây)."""
+    std = np.std(ppg_filtered)
+    if std == 0:
+        return np.array([])
+    z = (ppg_filtered - np.mean(ppg_filtered)) / std
+    peaks, _ = sp_signal.find_peaks(
+        z, distance=int(MIN_BEAT_DISTANCE_S * fs), prominence=PEAK_PROMINENCE_Z
+    )
+    return peaks / fs
+
+
+def beats_to_nn(beat_times_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Đổi thời điểm nhịp sang chuỗi khoảng NN (ms) và lọc giới hạn sinh lý 250–2000 ms.
+
+    Với rung nhĩ (AFib), độ bất thường của chuỗi NN chính là tín hiệu bệnh lý nên chỉ lọc
+    ngưỡng sinh lý tuyệt đối, không lọc theo độ lệch median.
+    """
+    if len(beat_times_s) < 2:
+        return np.array([]), np.array([])
+    nn = np.diff(beat_times_s) * 1000.0
+    nn_times = beat_times_s[1:]
+    mask = (nn >= NN_MIN_MS) & (nn <= NN_MAX_MS)
+    return nn[mask], nn_times[mask]
