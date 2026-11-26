@@ -24,6 +24,11 @@ logger = logging.getLogger("uvicorn.error")
 
 CALLBACK_RETRY_DELAYS = (1.0, 3.0, 7.0)
 
+# Backoff khi chưa kết nối được RabbitMQ lúc khởi động (2s, 4s, 8s, ... tối đa 30s).
+# connect_robust chỉ tự kết nối lại SAU lần kết nối thành công đầu tiên, nên lần đầu phải tự thử lại.
+STARTUP_RETRY_BASE_DELAY = 2.0
+STARTUP_RETRY_MAX_DELAY = 30.0
+
 
 def _redact_broker_url(url: str) -> str:
     """Che thông tin xác thực trong RABBITMQ_URL trước khi ghi log."""
@@ -95,35 +100,81 @@ class RabbitMQConsumer:
         max_workers = max(1, int(getattr(settings, "AI_MAX_WORKERS", 2) or 2))
         self._max_workers = max_workers
         self._executor: ThreadPoolExecutor | None = None
+        self._connect_task: asyncio.Task | None = None
 
     async def start(self):
-        """Kết nối RabbitMQ và bắt đầu lắng nghe hàng đợi."""
+        """Bắt đầu kết nối RabbitMQ ở nền; không chặn quá trình khởi động ứng dụng.
+
+        Nếu broker chưa sẵn sàng (ví dụ container RabbitMQ khởi động chậm hơn), consumer
+        thử lại với backoff thay vì bỏ cuộc, để service không "sống" mà không nhận message nào.
+        """
         if not settings.RABBITMQ_URL:
             logger.info("RabbitMQ URL not configured. Consumer will not start.")
             return
+        if self._connect_task is not None and not self._connect_task.done():
+            return
+        self._connect_task = asyncio.create_task(
+            self._connect_with_retry(), name="rabbitmq-connect"
+        )
 
-        try:
-            safe_url = _redact_broker_url(settings.RABBITMQ_URL)
-            logger.info(f"Connecting to RabbitMQ at {safe_url} (prefetch={self._max_workers})...")
-            self.connection = await aio_pika.connect_robust(settings.RABBITMQ_URL)
-            self.channel = await self.connection.channel()
-            await self.channel.set_qos(prefetch_count=self._max_workers)
+    async def _connect_with_retry(self):
+        safe_url = _redact_broker_url(settings.RABBITMQ_URL)
+        delay = STARTUP_RETRY_BASE_DELAY
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                logger.info(
+                    f"Connecting to RabbitMQ at {safe_url} "
+                    f"(attempt {attempt}, prefetch={self._max_workers})..."
+                )
+                await self._connect_and_consume()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    f"RabbitMQ connection attempt {attempt} failed: {e}. Retrying in {delay:.0f}s."
+                )
+                await self._close_connection()
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, STARTUP_RETRY_MAX_DELAY)
 
-            # Khai báo queue (durable=True để khớp với cấu hình Queue(..., true) bên Spring Boot)
-            self.queue = await self.channel.declare_queue(settings.RABBITMQ_QUEUE, durable=True)
+    async def _connect_and_consume(self):
+        self.connection = await aio_pika.connect_robust(settings.RABBITMQ_URL)
+        self.channel = await self.connection.channel()
+        await self.channel.set_qos(prefetch_count=self._max_workers)
 
-            self._is_running = True
-            logger.info(f"Connected to RabbitMQ! Listening on queue '{settings.RABBITMQ_QUEUE}'...")
-            await self.queue.consume(self.on_message, no_ack=False)
-        except Exception as e:
-            logger.error(f"Failed to start RabbitMQ consumer: {str(e)}")
-            # Không raise để ứng dụng vẫn khởi động được khi local chưa mở RabbitMQ
+        # Khai báo queue (durable=True để khớp với cấu hình Queue(..., true) bên Spring Boot)
+        self.queue = await self.channel.declare_queue(settings.RABBITMQ_QUEUE, durable=True)
+
+        await self.queue.consume(self.on_message, no_ack=False)
+        self._is_running = True
+        logger.info(f"Connected to RabbitMQ! Listening on queue '{settings.RABBITMQ_QUEUE}'...")
+
+    async def _close_connection(self):
+        connection, self.connection = self.connection, None
+        self.channel = None
+        self.queue = None
+        if connection is not None and not connection.is_closed:
+            try:
+                await connection.close()
+            except Exception as e:
+                logger.warning(f"Error while closing RabbitMQ connection: {e}")
 
     async def stop(self):
-        """Đóng kết nối RabbitMQ khi ứng dụng tắt."""
+        """Dừng thử kết nối (nếu đang chạy) và đóng kết nối RabbitMQ khi ứng dụng tắt."""
         self._is_running = False
-        if self.connection and not self.connection.is_closed:
-            await self.connection.close()
+        task, self._connect_task = self._connect_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        had_connection = self.connection is not None and not self.connection.is_closed
+        await self._close_connection()
+        if had_connection:
             logger.info("RabbitMQ connection closed.")
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
