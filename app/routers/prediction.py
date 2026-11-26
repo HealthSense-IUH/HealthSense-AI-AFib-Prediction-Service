@@ -23,7 +23,8 @@ from app.services.feature_engineering import (
 from app.services.prediction import prediction_service
 from app.services.recording import prepare_recording
 from app.services.v6.csv_loader import load_ppg_csv_bytes
-from app.services.windowing import analyse_recording
+from app.services.v6.temporal_rule import classify_afib_label
+from app.services.windowing import analyse_recording_with_features
 
 router = APIRouter(prefix="/api", tags=["Prediction"])
 
@@ -124,17 +125,28 @@ def _predict_csv_sync(content: bytes) -> PredictionResponse:
     # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu, giống hệt consumer RabbitMQ
     time_ms_array, ppg_array, fs = prepare_recording(parsed.time_values, parsed.ppg_values)
 
-    # Đặc trưng của cả bản ghi (hiển thị) + dự đoán theo cửa sổ 30 s / bước 10 s
-    features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
-    analysis = analyse_recording(time_ms_array, ppg_array, fs, prediction_service)
+    # Dự đoán theo cửa sổ 30 s / bước 10 s trước để 1 đoạn rung tay cục bộ không làm rớt oan bản ghi
+    analysis, best_window_features = analyse_recording_with_features(
+        time_ms_array, ppg_array, fs, prediction_service
+    )
+    try:
+        features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
+    except PoorSignalQualityError:
+        features = dict(best_window_features)
+
     _, _, _, _, model_version = prediction_service.get_state_snapshot()
+    afib_probability = round(analysis["meanProbability"], 4)
+    rule_alert = bool(analysis["alert"]) if analysis.get("temporalRuleAvailable") else None
+    risk_label = classify_afib_label(afib_probability, af_alert=rule_alert)
 
     return PredictionResponse(
         prediction="AFib_Probability",
-        confidence=round(analysis["meanProbability"], 4),
+        confidence=afib_probability,
         features=HRVFeatures(**features),
         model_version=model_version,
         window_analysis=analysis,
+        af_alert=bool(analysis["alert"]),
+        risk_label=risk_label,
     )
 
 

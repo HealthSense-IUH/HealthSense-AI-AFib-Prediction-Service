@@ -131,6 +131,49 @@ class ApiEndpointsTests(unittest.TestCase):
         self.assertAlmostEqual(body["confidence"], 0.12, places=3)
         self.assertEqual(body["window_analysis"]["acceptedWindows"], 5)
         self.assertFalse(body["window_analysis"]["alert"])
+        self.assertFalse(body["af_alert"])
+        self.assertEqual(body["risk_label"], "NORMAL")
+
+    def test_predict_csv_survives_partial_motion_burst_using_clean_windows(self):
+        # 52s clean PPG followed by 20s severe high-frequency motion noise:
+        # whole-recording SQI fails, yet the first 3 sliding 30s windows are clean and valid!
+        rng = np.random.default_rng(42)
+        fs = 100.0
+        t = np.arange(int(72.0 * fs)) / fs
+        rr = np.clip(rng.normal(60.0 / 72.0, 0.015, size=120), 0.5, 1.5)
+        phase = np.interp(t, np.concatenate([[0.0], np.cumsum(rr)]), np.arange(len(rr) + 1))
+        ppg = 100000.0 + 1200.0 * (np.sin(2 * np.pi * phase) + 0.25 * np.sin(4 * np.pi * phase))
+        # Inject strong high-frequency noise into the last 20 seconds (52s..72s)
+        ppg[int(52.0 * fs) :] = 100000.0 + rng.normal(0.0, 25000.0, size=int(20.0 * fs))
+        lines = ["Time(ms),IR"] + [
+            f"{ti:.1f},{vi:.2f}" for ti, vi in zip(t * 1000.0, ppg, strict=True)
+        ]
+        csv_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+
+        fake_snapshot = (object(), ["HR_mean", "PPG_AC"], True, "v6_stacking.pkl", "v6.0.0")
+        with (
+            patch.object(
+                prediction_router.prediction_service,
+                "get_state_snapshot",
+                return_value=fake_snapshot,
+            ),
+            patch.object(
+                prediction_router.prediction_service,
+                "predict_with_base_probabilities",
+                return_value=(0.15, {"ExtraTrees": 0.14, "RandomForest": 0.15, "XGBoost": 0.16}),
+            ),
+        ):
+            response = self.client.post(
+                "/api/predict-csv",
+                files={"file": ("partial_motion_72s.csv", csv_bytes, "text/csv")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertGreaterEqual(body["window_analysis"]["acceptedWindows"], 2)
+        self.assertGreaterEqual(body["window_analysis"]["rejectedWindows"], 1)
+        self.assertEqual(body["risk_label"], "NORMAL")
+        self.assertIsNotNone(body["features"]["HR_mean"])
 
 
 if __name__ == "__main__":

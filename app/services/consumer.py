@@ -11,14 +11,17 @@ import aio_pika
 import httpx
 
 from app.config import settings
-from app.services.feature_engineering import extract_features_from_csv_data
+from app.services.feature_engineering import (
+    PoorSignalQualityError,
+    extract_features_from_csv_data,
+)
 from app.services.prediction import prediction_service
 from app.services.recording import prepare_recording
 from app.services.s3_client import s3_client
 from app.services.v6.csv_loader import load_ppg_csv_bytes
 from app.services.v6.display_metrics import build_chart_waveform
 from app.services.v6.temporal_rule import classify_afib_label
-from app.services.windowing import analyse_recording
+from app.services.windowing import analyse_recording_with_features
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -261,10 +264,35 @@ class RabbitMQConsumer:
             # Đổi đơn vị thời gian, ước lượng fs và bỏ 2 giây đầu (dùng chung với endpoint HTTP)
             time_ms_array, ppg_array, fs = prepare_recording(parsed.time_values, parsed.ppg_values)
 
+            # 3. Dự đoán theo cửa sổ 30 s / bước 10 s và quy tắc temporal persistence (V6 Global Rule V2).
+            # Chạy theo cửa sổ TRƯỚC để 1 đoạn rung tay cục bộ không làm rớt oan các cửa sổ 30 s sạch.
             logger.info(
-                f"[Record {record_id}] Extracting HRV features (fs={fs:.2f}Hz, samples after 2s trim={len(ppg_array)})..."
+                f"[Record {record_id}] Running window-level AFib prediction "
+                f"(fs={fs:.2f}Hz, samples after 2s trim={len(ppg_array)})..."
             )
-            features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
+            analysis, best_window_features = analyse_recording_with_features(
+                time_ms_array, ppg_array, fs, prediction_service
+            )
+            afib_probability = round(analysis["meanProbability"], 4)
+            logger.info(
+                f"[Record {record_id}] Windows accepted={analysis['acceptedWindows']} "
+                f"rejected={analysis['rejectedWindows']} alert={analysis['alert']} "
+                f"branch={analysis['alertBranch']}"
+            )
+
+            # 4. Tính đặc trưng hiển thị toàn bản ghi; nếu cả đoạn 70s bị nhiễu cục bộ làm rớt SQI
+            # thì fallback sang cửa sổ 30s sạch nhất thay vì đánh FAILED toàn bộ bản ghi.
+            try:
+                features = extract_features_from_csv_data(time_ms_array, ppg_array, fs=fs)
+            except PoorSignalQualityError as whole_err:
+                logger.warning(
+                    f"[Record {record_id}] Whole-recording SQI failed ({whole_err}); "
+                    f"falling back to cleanest accepted 30s window "
+                    f"({analysis['acceptedWindows']}/{len(analysis['windows'])} accepted)."
+                )
+                features = dict(best_window_features)
+                features["displayFeaturesSource"] = "best_accepted_window"
+
             features.update(parsed.device_metrics)
 
             # --- TẠO DỮ LIỆU ĐỒ THỊ 300 ĐIỂM CHO APP/WEB ---
@@ -277,31 +305,24 @@ class RabbitMQConsumer:
                 logger.error(f"[Record {record_id}] Failed to generate chartData: {str(chart_err)}")
                 features["chartData"] = []
 
-            # 3. Dự đoán theo cửa sổ 30 s / bước 10 s và quy tắc temporal persistence (V6 Global Rule V2).
-            logger.info(f"[Record {record_id}] Running window-level AFib prediction...")
-            analysis = analyse_recording(time_ms_array, ppg_array, fs, prediction_service)
-            afib_probability = round(analysis["meanProbability"], 4)
             features["windowAnalysis"] = analysis
-            features["afAlert"] = analysis["alert"]
-            logger.info(
-                f"[Record {record_id}] Windows accepted={analysis['acceptedWindows']} "
-                f"rejected={analysis['rejectedWindows']} alert={analysis['alert']} "
-                f"branch={analysis['alertBranch']}"
-            )
+            features["afAlert"] = bool(analysis["alert"])
 
-            callback_label = classify_afib_label(afib_probability)
+            rule_alert = bool(analysis["alert"]) if analysis.get("temporalRuleAvailable") else None
+            callback_label = classify_afib_label(afib_probability, af_alert=rule_alert)
 
             logger.info(
-                f"[Record {record_id}] Prediction done: prob={afib_probability:.4f}, label={callback_label}"
+                f"[Record {record_id}] Prediction done: prob={afib_probability:.4f}, "
+                f"afAlert={analysis['alert']}, label={callback_label}"
             )
 
-            # 4. Gửi HTTP PATCH callback về Core Service (kèm retry & HMAC signature)
+            # 5. Gửi HTTP PATCH callback về Core Service (kèm retry & HMAC signature)
             _, _, _, active_model_file, model_version = prediction_service.get_state_snapshot()
             callback_payload = {
                 "recordId": record_id,
                 "predictionLabel": callback_label,
                 "confidence": round(afib_probability, 4),
-                "hrvFeaturesJson": json.dumps(features),
+                "hrvFeaturesJson": json.dumps(features, allow_nan=False),
                 "afAlert": bool(analysis["alert"]),
                 "modelVersion": model_version or active_model_file or settings.MODEL_FILE,
             }

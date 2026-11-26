@@ -55,11 +55,11 @@ class SameInputForBothEntryPointsTest(unittest.TestCase):
     def capture(self):
         captured = {}
 
-        def fake_extract(time_ms, ppg, fs):
+        def fake_analyse(time_ms, ppg, fs, predictor):
             captured.update(time_ms=np.asarray(time_ms), ppg=np.asarray(ppg), fs=fs)
             raise PoorSignalQualityError("stop after capture")
 
-        return captured, fake_extract
+        return captured, fake_analyse
 
     def test_endpoint_and_consumer_trim_identically(self):
         from fastapi.testclient import TestClient
@@ -70,7 +70,7 @@ class SameInputForBothEntryPointsTest(unittest.TestCase):
         content = device_csv()
 
         endpoint, fake = self.capture()
-        with patch("app.routers.prediction.extract_features_from_csv_data", side_effect=fake):
+        with patch("app.routers.prediction.analyse_recording_with_features", side_effect=fake):
             response = TestClient(app).post(
                 "/api/predict-csv", files={"file": ("rec.csv", io.BytesIO(content), "text/csv")}
             )
@@ -79,7 +79,7 @@ class SameInputForBothEntryPointsTest(unittest.TestCase):
         queue, fake = self.capture()
         with (
             patch("app.services.consumer.s3_client.download_file_as_bytes", return_value=content),
-            patch("app.services.consumer.extract_features_from_csv_data", side_effect=fake),
+            patch("app.services.consumer.analyse_recording_with_features", side_effect=fake),
             patch("app.services.consumer.httpx.Client", MagicMock()),
         ):
             consumer._process_record_sync(1, "records/rec.csv", 1)

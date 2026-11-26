@@ -22,23 +22,43 @@ _MIN_SAMPLES_AFTER_TRIM = 100
 
 
 def prepare_recording(time_values, ppg_values) -> tuple[np.ndarray, np.ndarray, float]:
-    """Chuẩn hóa cột thời gian về ms, ước lượng tần số lấy mẫu `fs` và cắt bỏ 2 giây khởi động."""
-    time_ms = np.asarray(time_values, dtype=float)
+    """Chuẩn hóa cột thời gian về ms, ước lượng tần số lấy mẫu `fs` (robust median) và cắt bỏ 2 giây đầu."""
+    time_ms = np.asarray(time_values, dtype=float).copy()
     ppg = np.asarray(ppg_values, dtype=float)
     if len(time_ms) != len(ppg):
         raise ValueError("Cột thời gian và cột PPG phải có cùng số mẫu.")
 
-    if len(time_ms) >= 2 and np.max(time_ms) < 100000 and np.mean(np.diff(time_ms)) < 1.0:
-        time_ms = time_ms * 1000.0
+    # Xác định đơn vị giây vs mili-giây bằng các mốc thời gian hữu hạn (tránh 1 giá trị NaN làm hỏng max/mean)
+    finite_mask = np.isfinite(time_ms)
+    finite_times = time_ms[finite_mask]
+    if len(finite_times) >= 2:
+        raw_diffs = np.diff(finite_times[:_FS_ESTIMATE_SAMPLES])
+        pos_raw_diffs = raw_diffs[np.isfinite(raw_diffs) & (raw_diffs > 0)]
+        if (
+            len(pos_raw_diffs) > 0
+            and float(np.max(finite_times)) < 100000.0
+            and float(np.median(pos_raw_diffs)) < 1.0
+        ):
+            time_ms = time_ms * 1000.0
+            finite_times = time_ms[finite_mask]
 
+    # Ước lượng fs bằng trung vị bước thời gian dương (miễn nhiễm 1-2 dòng lỗi timestamp/rớt gói)
     fs = DEFAULT_FS
-    if len(time_ms) >= 2:
-        dt_s = np.mean(np.diff(time_ms[:_FS_ESTIMATE_SAMPLES])) / 1000.0
-        if dt_s > 0:
-            fs = 1.0 / dt_s
+    if len(finite_times) >= 2:
+        sample_diffs = np.diff(finite_times[:_FS_ESTIMATE_SAMPLES])
+        pos_diffs = sample_diffs[np.isfinite(sample_diffs) & (sample_diffs > 0)]
+        if len(pos_diffs) > 0:
+            dt_s = float(np.median(pos_diffs)) / 1000.0
+            if np.isfinite(dt_s) and dt_s > 0:
+                fs = 1.0 / dt_s
 
     if len(time_ms) > 0:
-        keep = time_ms >= time_ms[0] + WARMUP_MS
+        first_valid_t = float(finite_times[0]) if len(finite_times) > 0 else np.nan
+        keep = (
+            np.isfinite(time_ms) & (time_ms >= first_valid_t + WARMUP_MS)
+            if np.isfinite(first_valid_t)
+            else np.zeros(len(time_ms), dtype=bool)
+        )
         if np.sum(keep) >= _MIN_SAMPLES_AFTER_TRIM:
             time_ms, ppg = time_ms[keep], ppg[keep]
         else:

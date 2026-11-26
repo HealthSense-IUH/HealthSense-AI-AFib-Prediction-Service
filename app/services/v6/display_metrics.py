@@ -64,16 +64,35 @@ def perfusion_index(ppg_raw: np.ndarray, ppg_filtered: np.ndarray) -> dict:
 
 def build_chart_waveform(ppg_array: np.ndarray, fs: float, target_points: int = 300) -> list[float]:
     """Sinh mảng 300 điểm sóng PPG chuẩn hóa [0, 100] phục vụ vẽ biểu đồ trên App/Web."""
-    y_inverted = -1.0 * ppg_array
-    nyq = 0.5 * fs
-    b, a = sp_signal.butter(3, [0.5 / nyq, 5.0 / nyq], btype="band", output="ba")  # type: ignore
-    y_clean = sp_signal.filtfilt(b, a, y_inverted)
+    signal = np.asarray(ppg_array, dtype=float)
+    if signal.ndim != 1 or len(signal) == 0 or not np.isfinite(fs) or fs <= 2.0:
+        return []
+    good = np.isfinite(signal)
+    if good.sum() < 2:
+        return []
+    if not good.all():
+        idx = np.arange(len(signal))
+        signal = np.interp(idx, idx[good], signal[good])
+
+    y_inverted = -1.0 * signal
+    low_hz = 0.5
+    high_hz = min(5.0, 0.45 * fs)
+    if high_hz > low_hz:
+        sos = sp_signal.butter(3, [low_hz, high_hz], btype="bandpass", fs=fs, output="sos")
+        min_len = 3 * (2 * sos.shape[0] + 1)
+        y_clean = (
+            sp_signal.sosfiltfilt(sos, y_inverted) if len(y_inverted) > min_len else y_inverted
+        )
+    else:
+        y_clean = y_inverted
 
     y_resampled = (
         sp_signal.resample(y_clean, target_points) if len(y_clean) > target_points else y_clean
     )
-    y_min = np.min(y_resampled)
-    y_max = np.max(y_resampled)
+    if not np.isfinite(y_resampled).all():
+        return []
+    y_min = float(np.min(y_resampled))
+    y_max = float(np.max(y_resampled))
     y_norm = (
         100.0 * (y_resampled - y_min) / (y_max - y_min)
         if y_max > y_min

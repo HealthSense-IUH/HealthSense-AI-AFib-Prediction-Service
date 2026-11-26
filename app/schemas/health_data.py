@@ -65,6 +65,14 @@ class PredictionResponse(BaseModel):
             "cổng SQI loại, xác suất trung bình và quyết định của quy tắc temporal persistence."
         ),
     )
+    af_alert: bool | None = Field(
+        default=None,
+        description="Quyết định cảnh báo bền vững của quy tắc Global Rule V2 (nếu chạy theo cửa sổ).",
+    )
+    risk_label: str | None = Field(
+        default=None,
+        description="Nhãn phân tầng rủi ro sàng lọc đồng bộ với Global Rule V2 (NORMAL, UNCERTAIN, AFIB_SUSPECTED, AFIB).",
+    )
 
 
 class HealthCheckResponse(BaseModel):

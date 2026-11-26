@@ -72,19 +72,35 @@ def evaluate_temporal_rule(windows: list[dict]) -> dict:
     return {"alert": False, "alertBranch": None, "alertTimeS": None}
 
 
-def classify_afib_label(mean_probability: float) -> str:
-    """Ánh xạ xác suất trung bình sang nhãn sàng lọc trả về Core Service."""
+def classify_afib_label(mean_probability: float, af_alert: bool | None = None) -> str:
+    """Ánh xạ xác suất trung bình & quyết định Global Rule V2 sang nhãn sàng lọc trả về Core Service.
+
+    - Khi `af_alert=True` (Global Rule V2 đã kích hoạt bền vững): luôn trả `AFIB`, tránh mâu thuẫn
+      với trường hợp cơn rung nhĩ ngắn (2 cửa sổ >= 0.90) nhưng trung bình 5 cửa sổ thấp.
+    - Khi `af_alert=False` (Global Rule V2 không kích hoạt, ví dụ 3 model bất đồng `sigma > 0.05`
+      hoặc chỉ nhiễu 1 cửa sổ): chặn tối đa ở `AFIB_SUSPECTED`, không khẳng định `AFIB`.
+    - Khi `af_alert=None` (chế độ legacy không có stacking): phân ngưỡng thuần theo xác suất.
+    """
+    if af_alert is True:
+        return "AFIB"
     if mean_probability < 0.30:
         return "NORMAL"
     if mean_probability < 0.50:
         return "UNCERTAIN"
-    if mean_probability < 0.70:
+    if mean_probability < 0.70 or af_alert is False:
         return "AFIB_SUSPECTED"
     return "AFIB"
 
 
-def analyse_recording(time_ms, ppg, fs: float, predictor: WindowPredictor) -> dict:
-    """Chạy phân tích từng cửa sổ 30s, tính xác suất trung bình và đánh giá Temporal Rule V2."""
+def analyse_recording_with_features(
+    time_ms, ppg, fs: float, predictor: WindowPredictor
+) -> tuple[dict, dict]:
+    """Chạy phân tích từng cửa sổ 30s, trả về `(analysis, best_window_features)`.
+
+    `best_window_features` là dict đặc trưng của cửa sổ 30s sạch nhất (ưu tiên `sqi_spectral_conc`
+    cao nhất), dùng làm fallback hiển thị khi bản ghi 70s có 1 đoạn rung tay làm rớt SQI toàn đoạn
+    nhưng vẫn còn nhiều cửa sổ 30s sạch hợp lệ.
+    """
     from app.services.feature_engineering import extract_features_from_csv_data
 
     time_ms = np.asarray(time_ms, dtype=float)
@@ -96,6 +112,9 @@ def analyse_recording(time_ms, ppg, fs: float, predictor: WindowPredictor) -> di
         )
 
     windows = []
+    best_features: dict | None = None
+    best_quality_score = -1.0
+
     for index, (start, stop) in enumerate(slices):
         window: dict[str, Any] = {
             "index": index,
@@ -112,18 +131,22 @@ def analyse_recording(time_ms, ppg, fs: float, predictor: WindowPredictor) -> di
                 sigmaDis=sigma,
                 baseProbabilities={name: float(p) for name, p in base.items()},
             )
+            quality_score = float(features.get("sqi_spectral_conc") or 0.0)
+            if best_features is None or quality_score > best_quality_score:
+                best_features = dict(features)
+                best_quality_score = quality_score
         except PoorSignalQualityError as error:
             window.update(accepted=False, reason=str(error))
         windows.append(window)
 
     accepted = [w for w in windows if w["accepted"]]
-    if not accepted:
+    if not accepted or best_features is None:
         raise PoorSignalQualityError(
             "Không cửa sổ 30 giây nào đạt chất lượng tín hiệu; vui lòng giữ yên tay và đo lại."
         )
 
     decision = evaluate_temporal_rule(windows)
-    return {
+    analysis = {
         "windowSeconds": WINDOW_S,
         "stepSeconds": STEP_S,
         "windows": windows,
@@ -133,3 +156,10 @@ def analyse_recording(time_ms, ppg, fs: float, predictor: WindowPredictor) -> di
         "temporalRuleAvailable": all(w["sigmaDis"] is not None for w in accepted),
         **decision,
     }
+    return analysis, best_features
+
+
+def analyse_recording(time_ms, ppg, fs: float, predictor: WindowPredictor) -> dict:
+    """Chạy phân tích từng cửa sổ 30s, tính xác suất trung bình và đánh giá Temporal Rule V2."""
+    analysis, _ = analyse_recording_with_features(time_ms, ppg, fs, predictor)
+    return analysis
