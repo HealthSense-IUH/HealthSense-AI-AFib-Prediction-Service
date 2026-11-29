@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 
 from app.services.hrv_v4 import PoorSignalQualityError
-from app.services.recording import WARMUP_MS, prepare_recording
+from app.services.recording import TARGET_FS, WARMUP_MS, prepare_recording, resample_to_target_fs
+from app.services.v6.signal_processing import bandpass_filter, beats_to_nn, detect_beats
 from app.services.windowing import window_slices
 
 FS = 100.0
@@ -47,6 +48,62 @@ class PrepareRecordingTest(unittest.TestCase):
     def test_length_mismatch_is_rejected(self):
         with self.assertRaises(ValueError):
             prepare_recording(np.arange(10.0), np.arange(9.0))
+
+    def test_multi_adapter_uniform_rates_resample_to_100hz_preserving_hr(self):
+        """Các adapter khác tần số (25/50/64/125/135/250 Hz) đều chuẩn hóa về 100 Hz và giữ đúng nhịp tim."""
+        expected_bpm = 72.0  # 1.2 Hz
+        for fs_in in (25.0, 50.0, 64.0, 125.0, 135.0, 250.0):
+            with self.subTest(fs_in=fs_in):
+                t_ms = np.arange(int(SECONDS * fs_in), dtype=float) * (1000.0 / fs_in)
+                # Mô phỏng tín hiệu cảm biến MAX30102 có DC offset lớn (100,000) + sóng mạch 1.2 Hz
+                ppg = 100000.0 + 500.0 * np.sin(2.0 * np.pi * (expected_bpm / 60.0) * t_ms / 1000.0)
+                out_t, out_ppg, out_fs = prepare_recording(t_ms, ppg)
+
+                self.assertAlmostEqual(out_fs, TARGET_FS, places=3)
+                self.assertEqual(len(window_slices(len(out_ppg), out_fs)), 5)
+                self.assertAlmostEqual(float(np.mean(out_ppg)), 100000.0, delta=50.0)
+                self.assertTrue(np.isfinite(out_t).all())
+                self.assertTrue(np.isfinite(out_ppg).all())
+
+                filtered = bandpass_filter(out_ppg, out_fs)
+                beats = detect_beats(filtered, out_fs)
+                nn_ms, _ = beats_to_nn(beats)
+                measured_bpm = 60000.0 / float(np.mean(nn_ms))
+                self.assertAlmostEqual(measured_bpm, expected_bpm, delta=1.0)
+
+    def test_ble_jitter_and_packet_loss_resample_uniformly_via_pchip(self):
+        """Timestamp BLE bị jitter + rớt gói + trùng mốc vẫn nội suy mượt về lưới đều 100 Hz."""
+        rng = np.random.default_rng(42)
+        fs_in = 50.0
+        n = int(SECONDS * fs_in)
+        base_t = np.arange(n, dtype=float) * (1000.0 / fs_in)
+        jitter = rng.uniform(-3.0, 3.0, size=n)
+        t_jittered = np.maximum.accumulate(base_t + jitter)
+        t_jittered[150] = t_jittered[149]  # duplicate timestamp
+        # Mô phỏng rớt 5 gói ở giữa bản ghi
+        keep = np.ones(n, dtype=bool)
+        keep[600:605] = False
+        t_jittered = t_jittered[keep]
+        ppg = 80000.0 + 400.0 * np.sin(2.0 * np.pi * 1.2 * t_jittered / 1000.0)
+
+        out_t, out_ppg, out_fs = prepare_recording(t_jittered, ppg)
+        self.assertAlmostEqual(out_fs, TARGET_FS, places=3)
+        dt = np.diff(out_t)
+        self.assertAlmostEqual(float(np.median(dt)), 10.0, places=3)
+        self.assertLess(float(np.std(dt)), 1e-3)
+
+        filtered = bandpass_filter(out_ppg, out_fs)
+        nn_ms, _ = beats_to_nn(detect_beats(filtered, out_fs))
+        self.assertAlmostEqual(60000.0 / float(np.mean(nn_ms)), 72.0, delta=1.5)
+
+    def test_low_sampling_rate_adapter_is_rejected(self):
+        """Thiết bị tần số quá thấp (<25 Hz, vd 10 Hz) phải bị từ chối rõ ràng."""
+        t_ms = np.arange(720, dtype=float) * 100.0  # 10 Hz
+        ppg = np.sin(2.0 * np.pi * 1.2 * t_ms / 1000.0)
+        with self.assertRaises(ValueError):
+            prepare_recording(t_ms, ppg)
+        with self.assertRaises(ValueError):
+            resample_to_target_fs(t_ms, ppg, fs_in=10.0)
 
 
 class SameInputForBothEntryPointsTest(unittest.TestCase):

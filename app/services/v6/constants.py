@@ -7,6 +7,8 @@ Toàn bộ hằng số lọc tín hiệu & dò nhịp ở đây phải khớp tu
 # ===== Bước 1: Tiền xử lý sóng PPG & dò nhịp =====
 WARMUP_MS = 2000.0  # Bỏ 2 giây đầu (nhiễu khởi động cảm biến)
 DEFAULT_FS = 125.0  # Tần số lấy mẫu mặc định (Hz) nếu cột thời gian lỗi
+TARGET_FS = 100.0  # Tần số chuẩn (Hz) mọi thiết bị/adapter được resample về trước khi phân tích
+MIN_SUPPORTED_FS = 25.0  # Ngưỡng tối thiểu thực tế cho PPG (Nyquist cho 0.5–8 Hz là >16 Hz)
 BANDPASS_LOW = 0.5  # Hz — cắt trôi đường nền / hô hấp chậm
 BANDPASS_HIGH = 8.0  # Hz — cắt nhiễu điện cao tần
 BANDPASS_ORDER = 4  # Butterworth bậc 4 (dùng sosfiltfilt không lệch pha)
