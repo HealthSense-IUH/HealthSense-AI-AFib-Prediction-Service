@@ -306,6 +306,8 @@ class RabbitMQConsumer:
                 features["chartData"] = []
 
             features["windowAnalysis"] = analysis
+            if analysis.get("xaiExplanation") is not None:
+                features["xaiExplanation"] = analysis["xaiExplanation"]
             features["afAlert"] = bool(analysis["alert"])
 
             rule_alert = bool(analysis["alert"]) if analysis.get("temporalRuleAvailable") else None

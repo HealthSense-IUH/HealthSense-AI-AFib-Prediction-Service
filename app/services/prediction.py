@@ -9,6 +9,7 @@ import threading
 import joblib
 
 from app.config import settings
+from app.services.v6.explainability import explain_prediction
 from app.services.v6.stacking_bundle import (
     extract_feature_names,
     run_model_inference,
@@ -152,6 +153,37 @@ class PredictionService:
         if not is_loaded or model is None:
             raise RuntimeError(f"Model '{active_model_file}' is not loaded.")
         return run_model_inference(model, expected_features, features_dict)
+
+    def explain(
+        self,
+        features_dict: dict,
+        *,
+        window_index: int | None = None,
+        window_range_s: tuple[float, float] | None = None,
+        p_meta: float | None = None,
+        sigma_dis: float | None = None,
+        base_probabilities: dict[str, float] | None = None,
+    ) -> dict | None:
+        """Tính giải thích XAI (Ensemble TreeSHAP / Tree Path Attribution) cho cửa sổ quyết định."""
+        model, expected_features, is_loaded, _, _ = self.get_state_snapshot()
+        if not is_loaded or model is None:
+            return None
+        try:
+            return explain_prediction(
+                model,
+                expected_features,
+                features_dict,
+                window_index=window_index,
+                window_range_s=window_range_s,
+                p_meta=p_meta,
+                sigma_dis=sigma_dis,
+                base_probabilities=base_probabilities,
+            )
+        except Exception:
+            logger.warning(
+                "XAI explanation failed; continuing without xaiExplanation.", exc_info=True
+            )
+            return None
 
 
 prediction_service = PredictionService()

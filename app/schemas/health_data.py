@@ -73,6 +73,10 @@ class PredictionResponse(BaseModel):
         default=None,
         description="Nhãn phân tầng rủi ro sàng lọc đồng bộ với Global Rule V2 (NORMAL, UNCERTAIN, AFIB_SUSPECTED, AFIB).",
     )
+    xai_explanation: dict | None = Field(
+        default=None,
+        description="Giải thích XAI (Ensemble TreeSHAP / Tree Path Attribution): xác suất từng base model, độ đồng thuận sigma_dis và top yếu tố HRV/PPG.",
+    )
 
 
 class HealthCheckResponse(BaseModel):

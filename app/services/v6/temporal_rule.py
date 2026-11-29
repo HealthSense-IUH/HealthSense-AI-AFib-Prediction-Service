@@ -112,6 +112,7 @@ def analyse_recording_with_features(
         )
 
     windows = []
+    window_features_by_index: dict[int, dict] = {}
     best_features: dict | None = None
     best_quality_score = -1.0
 
@@ -131,6 +132,7 @@ def analyse_recording_with_features(
                 sigmaDis=sigma,
                 baseProbabilities={name: float(p) for name, p in base.items()},
             )
+            window_features_by_index[index] = dict(features)
             quality_score = float(features.get("sqi_spectral_conc") or 0.0)
             if best_features is None or quality_score > best_quality_score:
                 best_features = dict(features)
@@ -146,16 +148,45 @@ def analyse_recording_with_features(
         )
 
     decision = evaluate_temporal_rule(windows)
+    mean_prob = float(np.mean([w["pMeta"] for w in accepted]))
+
+    # Chọn cửa sổ đại diện để giải thích XAI: nếu có cảnh báo hoặc xác suất cao thì chọn cửa sổ P_meta cao nhất,
+    # ngược lại chọn cửa sổ có chất lượng tín hiệu SQI sạch nhất.
+    xai_explanation = None
+    explain_fn = getattr(predictor, "explain", None)
+    if callable(explain_fn):
+        if decision["alert"] or mean_prob >= 0.5:
+            decisive_window = max(accepted, key=lambda w: float(w["pMeta"]))
+        else:
+            decisive_window = max(
+                accepted,
+                key=lambda w: float(
+                    window_features_by_index.get(w["index"], {}).get("sqi_spectral_conc") or 0.0
+                ),
+            )
+        decisive_features = window_features_by_index.get(decisive_window["index"])
+        if decisive_features is not None:
+            xai_explanation = explain_fn(
+                decisive_features,
+                window_index=decisive_window["index"],
+                window_range_s=(decisive_window["startS"], decisive_window["endS"]),
+                p_meta=decisive_window["pMeta"],
+                sigma_dis=decisive_window.get("sigmaDis"),
+                base_probabilities=decisive_window.get("baseProbabilities"),
+            )
+
     analysis = {
         "windowSeconds": WINDOW_S,
         "stepSeconds": STEP_S,
         "windows": windows,
         "acceptedWindows": len(accepted),
         "rejectedWindows": len(windows) - len(accepted),
-        "meanProbability": float(np.mean([w["pMeta"] for w in accepted])),
+        "meanProbability": mean_prob,
         "temporalRuleAvailable": all(w["sigmaDis"] is not None for w in accepted),
         **decision,
     }
+    if xai_explanation is not None:
+        analysis["xaiExplanation"] = xai_explanation
     return analysis, best_features
 
 

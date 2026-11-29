@@ -147,6 +147,7 @@ def _predict_csv_sync(content: bytes) -> PredictionResponse:
         window_analysis=analysis,
         af_alert=bool(analysis["alert"]),
         risk_label=risk_label,
+        xai_explanation=analysis.get("xaiExplanation"),
     )
 
 
